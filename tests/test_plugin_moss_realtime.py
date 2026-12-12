@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -35,6 +36,8 @@ class FakeMoss:
         self.connected = asyncio.Event()
         self.usage: dict[str, Any] = {}  # the receipt session.closed carries
         self.connections = 0
+        self.closes = 0
+        self.auto_close = True
 
     async def handler(self, request: web.Request) -> web.WebSocketResponse:
         assert request.headers["Authorization"] == "Bearer test-key"
@@ -64,8 +67,10 @@ class FakeMoss:
                     "conversation.item.created", item={"call_id": event["item"]["call_id"]}
                 )
             elif action == "session.close":
-                await self.send("session.closed", session_id="s-1", usage=self.usage)
-                await ws.close()
+                self.closes += 1
+                if self.auto_close:
+                    await self.send("session.closed", session_id="s-1", usage=self.usage)
+                    await ws.close()
             self.received.put_nowait(event)
         return ws
 
@@ -349,6 +354,95 @@ async def test_delegation_end(
     assert event["delegation_id"] == DELEGATION
 
     await session.aclose()
+
+
+async def test_observe_connections(server: tuple[FakeMoss, str]) -> None:
+    fake, url = server
+    epoch, started = time.time(), time.monotonic()
+    session = moss.RealtimeModel(api_key="test-key", base_url=url).session()
+    updates: asyncio.Queue[moss.ConnectionSnapshot] = asyncio.Queue()
+    session.observe_connections(updates.put_nowait)
+    attached = await asyncio.wait_for(updates.get(), 2)
+    assert epoch <= attached.timestamp <= time.time()
+    assert started <= attached.started_at <= time.monotonic()
+    assert attached.paused_at is attached.stopped_at is None
+    await fake.send("session.paused")
+    paused = await asyncio.wait_for(updates.get(), 2)
+    assert paused.paused_at is not None and paused.paused_at >= attached.started_at
+    assert paused.paused_seconds == 0
+    replay: list[moss.ConnectionSnapshot] = []
+    unsubscribe = session.observe_connections(replay.append)
+    assert replay == [paused]
+    unsubscribe()
+    unsubscribe()
+    await fake.send("session.resumed", paused_ms=9684)
+    resumed = await asyncio.wait_for(updates.get(), 2)
+    assert resumed.paused_seconds == 9.684 and resumed.paused_at is None
+    await fake.send("session.paused")
+    again = await asyncio.wait_for(updates.get(), 2)
+    await session.aclose()
+    stopped = updates.get_nowait()
+    assert stopped.paused_at == again.paused_at and stopped.paused_seconds == 9.684
+    assert stopped.stopped_at is not None and resumed.stopped_at is None
+    assert updates.empty() and replay == [paused]
+
+
+async def test_recycle_waits_for_receipt(
+    server: tuple[FakeMoss, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(moss.realtime, "_MAX_CONNECTION_SECONDS", 0)
+    fake, session, _ = await start(server)
+    fake.auto_close = False
+    reported: list[RealtimeModelMetrics] = []
+    session.on("metrics_collected", reported.append)
+    snapshots: list[moss.ConnectionSnapshot] = []
+    session.observe_connections(snapshots.append)
+    await fake.expect("session.close")
+    assert snapshots[-1].stopped_at is not None
+    assert not any(m.estimated for m in reported)
+    monkeypatch.setattr(moss.realtime, "_MAX_CONNECTION_SECONDS", 3300)
+    fake.connected.clear()
+    await fake.send("session.closed", usage={"audio_duration_ms": 1234})
+    await asyncio.wait_for(fake.connected.wait(), 2)
+    fake.auto_close = True
+    fake.usage = {"audio_duration_ms": 500}
+    await session.aclose()
+    assert [s.request_id for s in snapshots] == ["s-1#1", "s-1#1", "s-1#2", "s-1#2"]
+    assert [
+        (m.request_id, m.timestamp, m.session_duration)
+        for m in reported
+        if m.session_duration or m.estimated
+    ] == [
+        (snapshots[0].request_id, snapshots[0].timestamp, 1.234),
+        (snapshots[2].request_id, snapshots[2].timestamp, 0.5),
+    ]
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_shutdown_during_recycle(
+    server: tuple[FakeMoss, str], monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    monkeypatch.setattr(moss.realtime, "_MAX_CONNECTION_SECONDS", 0)
+    if not disconnect:
+        monkeypatch.setattr(moss.realtime, "_CLOSE_TIMEOUT", 0.1)
+    fake, session, _ = await start(server)
+    fake.auto_close = False
+    reported: list[RealtimeModelMetrics] = []
+    session.on("metrics_collected", reported.append)
+    snapshots: list[moss.ConnectionSnapshot] = []
+    session.observe_connections(snapshots.append)
+    await fake.expect("session.close")
+    shutdown = asyncio.gather(session.aclose(), session.aclose())
+    if disconnect:
+        assert fake.ws is not None
+        await fake.ws.close()
+    await asyncio.wait_for(shutdown, 2)
+    assert fake.closes == fake.connections == 1
+    stopped = snapshots[-1]
+    assert stopped.stopped_at is not None
+    estimates = [m for m in reported if m.estimated]
+    assert len(estimates) == 1
+    assert estimates[0].session_duration == stopped.stopped_at - stopped.started_at
 
 
 async def test_closing_reports_the_usage_receipt_once(server: tuple[FakeMoss, str]) -> None:

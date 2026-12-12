@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .realtime import RealtimeModel, RealtimeSession
+from .realtime import ConnectionSnapshot, RealtimeModel, RealtimeSession
 from .version import __version__
 
-__all__ = ["RealtimeModel", "RealtimeSession", "__version__"]
+__all__ = ["ConnectionSnapshot", "RealtimeModel", "RealtimeSession", "__version__"]
 
 from livekit.agents import Plugin
 

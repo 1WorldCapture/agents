@@ -27,7 +27,7 @@ What MOSS does differently from the OpenAI-style realtime APIs, and how this plu
 * Audio plays at the server's pace (``media.configure playback=server``), so no playback receipts.
 * MOSS bills each connection by its length and sends the usage once, in ``session.closed``. Each
   connection reports a ``RealtimeModelMetrics`` with that receipt; one that ends without it (a lost
-  connection, the 55-minute recycle) reports its own length with ``estimated=True``.
+  connection or a close timeout) reports its own length with ``estimated=True``.
 * Client delegation (``delegate_tool``): MOSS decides when a task goes to the background and sends
   ``session.delegation.created``. The plugin calls ``delegate_tool`` for it, a tool the agent runs
   asynchronously (``ctx.update()``), and maps what the tool reports back:
@@ -55,6 +55,7 @@ import re
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -83,6 +84,7 @@ OUTPUT_RATE = 48000
 _INPUT_FRAME_SAMPLES = INPUT_RATE // 50  # MOSS wants 20 ms frames at real-time speed
 # a connection lasts at most 60 minutes; reconnect to the same session a little before
 _MAX_CONNECTION_SECONDS = 55 * 60
+_CLOSE_TIMEOUT = 5.0
 _HANDSHAKE_TIMEOUT = 15.0
 _REPLY_TIMEOUT = 10.0
 _MAX_APPEND_CHARS = 2000  # one thinking/commentary append
@@ -221,6 +223,22 @@ class _Run:
     stopped: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class ConnectionSnapshot:
+    """One attachment, keyed like its final metrics. All times are seconds.
+
+    timestamp is Unix time at attach. started_at, stopped_at and paused_at use
+    time.monotonic(). paused_seconds counts only completed standby intervals.
+    """
+
+    request_id: str
+    timestamp: float
+    started_at: float
+    stopped_at: float | None = None
+    paused_seconds: float = 0.0
+    paused_at: float | None = None
+
+
 class RealtimeSession(llm.RealtimeSession):
     def __init__(self, realtime_model: RealtimeModel) -> None:
         super().__init__(realtime_model)
@@ -233,7 +251,7 @@ class RealtimeSession(llm.RealtimeSession):
         self._retries = 0
         self._out = utils.aio.Chan[str | bytes]()
         self._ready = False
-        self._closing = False
+        self._closing = asyncio.Event()
         self._update_lock = asyncio.Lock()
         self._updated: deque[asyncio.Future[dict[str, Any]]] = deque()
         self._expected: dict[str, deque[asyncio.Future[dict[str, Any]]]] = {}
@@ -249,7 +267,8 @@ class RealtimeSession(llm.RealtimeSession):
         self._turn_items: dict[str, str] = {}
         # usage is billed per connection: when this one attached, and whether its usage went out
         self._connections = 0
-        self._attached_at: float | None = None
+        self._snapshot: ConnectionSnapshot | None = None
+        self._observers: set[Callable[[ConnectionSnapshot], None]] = set()
         self._usage_reported = False
 
         self._resampler: rtc.AudioResampler | None = None
@@ -259,6 +278,24 @@ class RealtimeSession(llm.RealtimeSession):
         self._main_task = asyncio.create_task(self._main(), name="moss.RealtimeSession._main")
 
     # ------------------------------------------------------------------ public API
+
+    def observe_connections(
+        self, callback: Callable[[ConnectionSnapshot], None]
+    ) -> Callable[[], None]:
+        """Synchronously replay the current attachment, then notify on attach, standby,
+        resume and stop. Call the returned function to unsubscribe.
+        """
+
+        def notify(snapshot: ConnectionSnapshot) -> None:
+            try:
+                callback(snapshot)
+            except Exception:
+                logger.exception("MOSS connection observer failed")
+
+        self._observers.add(notify)
+        if self._snapshot is not None:
+            notify(self._snapshot)
+        return lambda: self._observers.discard(notify)
 
     @property
     def chat_ctx(self) -> llm.ChatContext:
@@ -381,18 +418,12 @@ class RealtimeSession(llm.RealtimeSession):
         pass  # the server tracks playback itself (playback=server)
 
     async def aclose(self) -> None:
-        if self._closing:
-            return
-        self._closing = True
-        if self._ready:
-            closed = self._expect("session.closed")
-            self._send({"action": "session.close"})
-            try:
-                await asyncio.wait_for(closed, 5.0)
-            except (asyncio.TimeoutError, APIConnectionError):
-                pass
+        if not self._closing.is_set():
+            self._closing.set()
+            if self._snapshot is None:
+                self._main_task.cancel()  # connecting or in retry backoff
+        await asyncio.wait([self._main_task])
         self._out.close()
-        await utils.aio.cancel_and_wait(self._main_task)
         for run in list(self._runs.values()):
             self._end_run(run)
 
@@ -440,11 +471,11 @@ class RealtimeSession(llm.RealtimeSession):
         return future
 
     async def _main(self) -> None:
-        while not self._closing:
+        while not self._closing.is_set():
             try:
                 await self._connection(reconnecting=self._session_id is not None)
             except Exception as e:
-                if self._closing:
+                if self._closing.is_set():
                     break
                 retries = self._retries
                 if retries >= self._opts.conn_options.max_retry:
@@ -475,9 +506,21 @@ class RealtimeSession(llm.RealtimeSession):
             self._opts.conn_options.timeout,
         )
         read_task = asyncio.create_task(self._read(ws), name="moss.read")
-        tasks = [read_task]
+        shutdown = asyncio.create_task(self._closing.wait(), name="moss.shutdown")
+        handshake = asyncio.create_task(self._handshake(ws), name="moss.handshake")
+        tasks: list[asyncio.Task[Any]] = [read_task, shutdown, handshake]
         try:
-            await self._handshake(ws)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if read_task in done:
+                read_task.result()
+                raise APIConnectionError("MOSS closed during handshake")
+            if shutdown in done:
+                if self._snapshot is not None:
+                    await utils.aio.cancel_and_wait(handshake)
+                    await self._close_connection(ws, read_task)
+                return
+            handshake.result()
+            tasks.remove(handshake)
             self._retries = 0
             if not reconnecting:
                 self._report_connection_acquired(time.perf_counter() - started)
@@ -485,17 +528,24 @@ class RealtimeSession(llm.RealtimeSession):
                 self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
             self._ready = True
             recycle = asyncio.create_task(self._recycle(), name="moss.recycle")
-            tasks += [asyncio.create_task(self._write(ws), name="moss.write"), recycle]
+            writer = asyncio.create_task(self._write(ws), name="moss.write")
+            tasks += [writer, recycle]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if read_task in done and not self._closing and recycle not in done:
+            if read_task in done:
                 read_task.result()  # raises what ended the read
                 raise APIConnectionError("MOSS closed the connection")
+            if writer in done:
+                writer.result()
+                raise APIConnectionError("MOSS writer stopped")
+            self._ready = False
+            await utils.aio.cancel_and_wait(writer)
+            await self._close_connection(ws, read_task)
         finally:
             self._ready = False
+            self._report_usage(None)
             await utils.aio.cancel_and_wait(*tasks)
             await ws.close()
-            self._report_usage(None)  # no receipt came: what the connection lasted
-            self._attached_at = None
+            self._snapshot = None
             # what was waiting for this connection will not hear back
             for future in [*self._updated, *(f for q in self._expected.values() for f in q)]:
                 if not future.done():
@@ -519,10 +569,6 @@ class RealtimeSession(llm.RealtimeSession):
         if self._opts.delegate_tool is not None:
             attach["delegation"] = {"type": "client"}
         attached = await request(attach, "session_attached")
-        self._session_id = attached.get("session_id") or self._session_id
-        self._connections += 1
-        self._attached_at = time.time()
-        self._usage_reported = False
         if self._opts.delegate_tool is not None and attached.get("delegation") != "client":
             logger.warning("MOSS did not grant client delegation: %s", attached.get("delegation"))
 
@@ -562,6 +608,23 @@ class RealtimeSession(llm.RealtimeSession):
             await asyncio.sleep(0.5)
         logger.debug("recycling the MOSS connection")
 
+    async def _close_connection(
+        self, ws: aiohttp.ClientWebSocketResponse, reader: asyncio.Task[None]
+    ) -> None:
+        # Shutdown and recycle share this one path. Never queue a close for the next socket.
+        if reader.done() or self._usage_reported:
+            return
+
+        async def close() -> None:
+            await ws.send_json({"action": "session.close"})
+            await reader  # returns on session.closed or disconnect
+
+        self._stop_clock()
+        try:
+            await asyncio.wait_for(close(), _CLOSE_TIMEOUT)
+        except asyncio.TimeoutError:
+            pass  # _connection reports an estimate at the frozen stop time
+
     async def _read(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while True:
             msg = await ws.receive()
@@ -571,6 +634,8 @@ class RealtimeSession(llm.RealtimeSession):
                 event = json.loads(msg.data)
                 try:
                     self._on_event(event.get("action", ""), event.get("data") or {})
+                    if event.get("action") == "session.closed":
+                        return
                 except Exception:
                     logger.exception("failed to handle a MOSS event: %s", event.get("action"))
             elif msg.type in (
@@ -582,13 +647,24 @@ class RealtimeSession(llm.RealtimeSession):
             elif msg.type == aiohttp.WSMsgType.ERROR:
                 raise APIConnectionError(f"MOSS WebSocket error: {ws.exception()}")
 
+    def _publish(self, snapshot: ConnectionSnapshot) -> None:
+        self._snapshot = snapshot
+        for notify in tuple(self._observers):
+            notify(snapshot)
+
+    def _stop_clock(self) -> None:
+        if self._snapshot is not None and self._snapshot.stopped_at is None:
+            self._publish(dataclasses.replace(self._snapshot, stopped_at=time.monotonic()))
+
     def _report_usage(self, usage: Any) -> None:
         """Report one connection's usage once: MOSS's final receipt (``session.closed``), or,
         when the connection ended without one, how long it lasted, marked as estimated."""
-        if self._attached_at is None or self._usage_reported:
+        if self._snapshot is None or self._usage_reported:
             return
+        self._stop_clock()
         self._usage_reported = True
-        now = time.time()
+        assert self._snapshot.stopped_at is not None
+        duration = self._snapshot.stopped_at - self._snapshot.started_at
         receipt = isinstance(usage, dict) and "audio_duration_ms" in usage
         if not receipt:
             logger.warning("MOSS sent no usage for this connection; reporting its length instead")
@@ -596,12 +672,10 @@ class RealtimeSession(llm.RealtimeSession):
             "metrics_collected",
             RealtimeModelMetrics(
                 label=self._realtime_model.label,
-                request_id=f"{self._session_id}#{self._connections}",
-                timestamp=self._attached_at,
-                duration=now - self._attached_at,
-                session_duration=(
-                    usage["audio_duration_ms"] / 1000 if receipt else now - self._attached_at
-                ),
+                request_id=self._snapshot.request_id,
+                timestamp=self._snapshot.timestamp,
+                duration=duration,
+                session_duration=usage["audio_duration_ms"] / 1000 if receipt else duration,
                 video_duration=usage.get("video_duration_ms", 0) / 1000 if receipt else 0.0,
                 web_search_count=int(usage.get("web_search_count", 0)) if receipt else 0,
                 estimated=not receipt,
@@ -619,7 +693,31 @@ class RealtimeSession(llm.RealtimeSession):
     def _on_event(self, action: str, data: dict[str, Any]) -> None:
         if (waiting := self._expected.get(action)) and not (future := waiting.popleft()).done():
             future.set_result(data)
-        if action == "session.updated":
+        if action == "session_attached" and self._snapshot is None:
+            self._session_id = data.get("session_id") or self._session_id
+            self._connections += 1
+            self._usage_reported = False
+            self._publish(
+                ConnectionSnapshot(
+                    f"{self._session_id}#{self._connections}", time.time(), time.monotonic()
+                )
+            )
+        elif action in ("session.paused", "session.resumed"):
+            current = self._snapshot
+            if current is None or current.stopped_at is not None:
+                return
+            if action == "session.paused" and current.paused_at is None:
+                self._publish(dataclasses.replace(current, paused_at=time.monotonic()))
+            elif action == "session.resumed" and current.paused_at is not None:
+                elapsed = time.monotonic() - current.paused_at
+                if isinstance(data.get("paused_ms"), (int, float)):
+                    elapsed = data["paused_ms"] / 1000
+                self._publish(
+                    dataclasses.replace(
+                        current, paused_at=None, paused_seconds=current.paused_seconds + elapsed
+                    )
+                )
+        elif action == "session.updated":
             if self._updated and not (future := self._updated.popleft()).done():
                 future.set_result(data)
         elif action == "session.closed":
