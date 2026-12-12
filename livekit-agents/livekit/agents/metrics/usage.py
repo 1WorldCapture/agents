@@ -63,6 +63,10 @@ class LLMModelUsage(_BaseModelUsage):
 
     session_duration: float = 0.0
     """Total session connection duration in seconds (for session-based billing like xAI)."""
+    video_duration: float = 0.0
+    """Total video input duration in seconds (for session-based billing)."""
+    web_search_count: int = 0
+    """Web searches the model ran itself (for models with built-in search billed per search)."""
 
 
 class TTSModelUsage(_BaseModelUsage):
@@ -240,6 +244,8 @@ class ModelUsageCollector:
             usage.output_audio_tokens += metrics.output_token_details.audio_tokens
             usage.output_tokens += metrics.output_tokens
             usage.session_duration += metrics.session_duration
+            usage.video_duration += metrics.video_duration
+            usage.web_search_count += metrics.web_search_count
 
         elif isinstance(metrics, TTSMetrics):
             provider, model = self._extract_provider_model(metrics)

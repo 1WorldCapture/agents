@@ -25,6 +25,9 @@ What MOSS does differently from the OpenAI-style realtime APIs, and how this plu
   ``response.audio.stop`` (``barge-in``) is an interruption. While a reply runs, the framework hears
   of the user's speech only at the interruption.
 * Audio plays at the server's pace (``media.configure playback=server``), so no playback receipts.
+* MOSS bills each connection by its length and sends the usage once, in ``session.closed``. Each
+  connection reports a ``RealtimeModelMetrics`` with that receipt; one that ends without it (a lost
+  connection, the 55-minute recycle) reports its own length with ``estimated=True``.
 * Client delegation (``delegate_tool``): MOSS decides when a task goes to the background and sends
   ``session.delegation.created``. The plugin calls ``delegate_tool`` for it, a tool the agent runs
   asynchronously (``ctx.update()``), and maps what the tool reports back:
@@ -59,6 +62,8 @@ import aiohttp
 
 from livekit import rtc
 from livekit.agents import APIConnectionError, llm, utils
+from livekit.agents.metrics import RealtimeModelMetrics
+from livekit.agents.metrics.base import Metadata
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -242,6 +247,10 @@ class RealtimeSession(llm.RealtimeSession):
         self._outputs: set[str] = set()  # tool outputs already handled, by item id
         self._user_speaking = False  # what the framework was told
         self._turn_items: dict[str, str] = {}
+        # usage is billed per connection: when this one attached, and whether its usage went out
+        self._connections = 0
+        self._attached_at: float | None = None
+        self._usage_reported = False
 
         self._resampler: rtc.AudioResampler | None = None
         self._resampler_rate = 0
@@ -485,6 +494,8 @@ class RealtimeSession(llm.RealtimeSession):
             self._ready = False
             await utils.aio.cancel_and_wait(*tasks)
             await ws.close()
+            self._report_usage(None)  # no receipt came: what the connection lasted
+            self._attached_at = None
             # what was waiting for this connection will not hear back
             for future in [*self._updated, *(f for q in self._expected.values() for f in q)]:
                 if not future.done():
@@ -509,6 +520,9 @@ class RealtimeSession(llm.RealtimeSession):
             attach["delegation"] = {"type": "client"}
         attached = await request(attach, "session_attached")
         self._session_id = attached.get("session_id") or self._session_id
+        self._connections += 1
+        self._attached_at = time.time()
+        self._usage_reported = False
         if self._opts.delegate_tool is not None and attached.get("delegation") != "client":
             logger.warning("MOSS did not grant client delegation: %s", attached.get("delegation"))
 
@@ -568,6 +582,38 @@ class RealtimeSession(llm.RealtimeSession):
             elif msg.type == aiohttp.WSMsgType.ERROR:
                 raise APIConnectionError(f"MOSS WebSocket error: {ws.exception()}")
 
+    def _report_usage(self, usage: Any) -> None:
+        """Report one connection's usage once: MOSS's final receipt (``session.closed``), or,
+        when the connection ended without one, how long it lasted, marked as estimated."""
+        if self._attached_at is None or self._usage_reported:
+            return
+        self._usage_reported = True
+        now = time.time()
+        receipt = isinstance(usage, dict) and "audio_duration_ms" in usage
+        if not receipt:
+            logger.warning("MOSS sent no usage for this connection; reporting its length instead")
+        self.emit(
+            "metrics_collected",
+            RealtimeModelMetrics(
+                label=self._realtime_model.label,
+                request_id=f"{self._session_id}#{self._connections}",
+                timestamp=self._attached_at,
+                duration=now - self._attached_at,
+                session_duration=(
+                    usage["audio_duration_ms"] / 1000 if receipt else now - self._attached_at
+                ),
+                video_duration=usage.get("video_duration_ms", 0) / 1000 if receipt else 0.0,
+                web_search_count=int(usage.get("web_search_count", 0)) if receipt else 0,
+                estimated=not receipt,
+                input_token_details=RealtimeModelMetrics.InputTokenDetails(),
+                output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
+                metadata=Metadata(
+                    model_name=self._realtime_model.model,
+                    model_provider=self._realtime_model.provider,
+                ),
+            ),
+        )
+
     # ------------------------------------------------------------------ server events
 
     def _on_event(self, action: str, data: dict[str, Any]) -> None:
@@ -576,6 +622,8 @@ class RealtimeSession(llm.RealtimeSession):
         if action == "session.updated":
             if self._updated and not (future := self._updated.popleft()).done():
                 future.set_result(data)
+        elif action == "session.closed":
+            self._report_usage(data.get("usage"))
         elif action == "input.speech.started":
             # while a reply runs, MOSS decides whether this is an interruption (response.audio.stop)
             if not any(not run.stopped for run in self._runs.values()):

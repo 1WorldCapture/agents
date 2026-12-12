@@ -193,6 +193,12 @@ class RealtimeModelMetrics(_BaseMetrics):
     """The duration of the response from created to done in seconds."""
     session_duration: float = 0.0
     """The duration of the session connection in seconds (for session-based billing like xAI)."""
+    video_duration: float = 0.0
+    """The duration of video input in seconds (for session-based billing)."""
+    web_search_count: int = 0
+    """Web searches the model ran itself (for models with built-in search billed per search)."""
+    estimated: bool = False
+    """Whether the plugin measured this usage itself because the provider did not report it."""
     ttft: float = -1
     """Time to first audio token in seconds. -1 if unavailable or no audio token was sent."""
     cancelled: bool = False

@@ -15,7 +15,8 @@ import pytest
 from aiohttp import WSMsgType, web
 
 from livekit import rtc
-from livekit.agents import llm, utils
+from livekit.agents import APIConnectOptions, llm, utils
+from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.plugins import moss
 
 pytestmark = pytest.mark.unit
@@ -32,12 +33,15 @@ class FakeMoss:
         self.audio_bytes = 0
         self.ws: web.WebSocketResponse | None = None
         self.connected = asyncio.Event()
+        self.usage: dict[str, Any] = {}  # the receipt session.closed carries
+        self.connections = 0
 
     async def handler(self, request: web.Request) -> web.WebSocketResponse:
         assert request.headers["Authorization"] == "Bearer test-key"
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.ws = ws
+        self.connections += 1
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
                 self.audio_bytes += len(msg.data)
@@ -60,7 +64,7 @@ class FakeMoss:
                     "conversation.item.created", item={"call_id": event["item"]["call_id"]}
                 )
             elif action == "session.close":
-                await self.send("session.closed", usage={})
+                await self.send("session.closed", session_id="s-1", usage=self.usage)
                 await ws.close()
             self.received.put_nowait(event)
         return ws
@@ -345,3 +349,46 @@ async def test_delegation_end(
     assert event["delegation_id"] == DELEGATION
 
     await session.aclose()
+
+
+async def test_closing_reports_the_usage_receipt_once(server: tuple[FakeMoss, str]) -> None:
+    fake, session, _ = await start(server)
+    fake.usage = {"audio_duration_ms": 12986, "video_duration_ms": 0, "web_search_count": 2}
+    reported: list[RealtimeModelMetrics] = []
+    session.on("metrics_collected", reported.append)
+
+    await session.aclose()
+    usage = [m for m in reported if m.session_duration or m.estimated]
+    assert len(usage) == 1
+    assert (usage[0].session_duration, usage[0].web_search_count) == (12.986, 2)
+    assert not usage[0].estimated
+    assert usage[0].request_id == "s-1#1"
+    assert usage[0].metadata and usage[0].metadata.model_provider == "MOSS"
+
+
+async def test_a_lost_connection_reports_its_length(server: tuple[FakeMoss, str]) -> None:
+    options = APIConnectOptions(max_retry=3, retry_interval=0.1, timeout=5)
+    fake, session, _ = await start(server, conn_options=options)
+    reported: list[RealtimeModelMetrics] = []
+    session.on("metrics_collected", reported.append)
+    await asyncio.sleep(0.3)
+
+    # MOSS drops the connection without a receipt; the plugin reattaches to the same session
+    fake.connected.clear()
+    assert fake.ws is not None
+    await fake.ws.close()
+    await asyncio.wait_for(fake.connected.wait(), 5)
+    assert fake.connections == 2
+    lost = [m for m in reported if m.estimated]
+    assert len(lost) == 1 and lost[0].request_id == "s-1#1"
+    assert 0.3 <= lost[0].session_duration < 2
+
+    # the second connection ends normally, with its own receipt
+    fake.usage = {"audio_duration_ms": 500, "video_duration_ms": 0, "web_search_count": 0}
+    await session.aclose()
+    assert [
+        (m.request_id, m.session_duration, m.estimated) for m in reported if m.session_duration
+    ] == [
+        ("s-1#1", lost[0].session_duration, True),
+        ("s-1#2", 0.5, False),
+    ]
