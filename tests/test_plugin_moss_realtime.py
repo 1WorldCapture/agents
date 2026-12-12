@@ -266,10 +266,9 @@ async def test_delegation_runs_the_delegate_tool(server: tuple[FakeMoss, str]) -
     assert "用户：帮我整理截图" in json.loads(calls[0].arguments)["task"]
 
     # what an async tool reports, as the framework hands it over
+    # the framework syncs only the outputs; ctx.update() marks the call the plugin handed over
     ctx = session.chat_ctx
-    call = calls[0].model_copy()
-    call.extra["__livekit_agents_tool_non_blocking"] = True  # the tool released the turn first
-    ctx.items.append(call)
+    calls[0].extra["__livekit_agents_tool_non_blocking"] = True
     reports = [
         (DELEGATION, "开始了", False, False),
         (f"{DELEGATION}_update_1", "找到 12 张", False, False),
@@ -329,7 +328,6 @@ async def test_delegation_end(
     # a tool that returns without ctx.update() first: its only output, under the call's own id,
     # is how the delegation ends
     ctx = session.chat_ctx
-    ctx.items.append(calls[0])
     ctx.items.append(
         llm.FunctionCallOutput(
             call_id=DELEGATION,

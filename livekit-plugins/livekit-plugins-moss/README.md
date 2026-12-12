@@ -27,7 +27,7 @@ API key 默认读环境变量 `MOSS_API_KEY`。
 | 抛出错误 | `session.commentary.append`（failed） |
 | 返回 `None` | `session.delegation.cancel`：任务取消，不再播报 |
 
-这个工具不会作为普通工具交给模型。
+这个工具不会作为普通工具交给模型。把它放进 `AsyncToolset` 时设 `tool_handling={"async_options": {"update_template": "{message}"}}`，MOSS 收到的就是进度原文，而不是框架给 LLM 包的那层说明。
 
 ## 行为说明
 

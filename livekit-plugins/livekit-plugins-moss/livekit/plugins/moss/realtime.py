@@ -129,8 +129,9 @@ class RealtimeModel(llm.RealtimeModel):
             reply_language: ``reply_language`` of the session, such as ``"zh"``.
             scenario: ``{"preset": ..., "description": ...}``, how readily the model takes turns.
             delegate_tool: Name of the agent's tool that runs MOSS client delegations. The tool
-                takes one string argument, the task, and reports through ``ctx.update()``. It is
-                not offered to the model as a tool; None turns delegation off.
+                takes one string argument, the task, and reports through ``ctx.update()``; give
+                its toolset the update template ``"{message}"`` so MOSS gets the bare report. It
+                is not offered to the model as a tool; None turns delegation off.
             delivery_lead_ms: How far ahead of playback the server may send audio. Less audio is
                 buffered when the user interrupts; None keeps the server default.
             conn_options: Retries and timeouts of the connection.
@@ -236,7 +237,9 @@ class RealtimeSession(llm.RealtimeSession):
         self._audio_refs: deque[str] = deque()  # run of each binary frame announced
         self._reply_futures: dict[str, asyncio.Future[llm.GenerationCreatedEvent]] = {}
         self._calls: dict[str, str] = {}  # MOSS call id -> its run, until its result goes out
-        self._delegations: set[str] = set()
+        # each open delegation's call, as handed to the framework: ctx.update() marks it
+        self._delegations: dict[str, llm.FunctionCall] = {}
+        self._outputs: set[str] = set()  # tool outputs already handled, by item id
         self._user_speaking = False  # what the framework was told
         self._turn_items: dict[str, str] = {}
 
@@ -284,6 +287,10 @@ class RealtimeSession(llm.RealtimeSession):
         for item in created:
             if item is None or item.type != "function_call_output":
                 continue  # MOSS keeps its own conversation; only tool results go back
+            # a sync of the whole agent context can bring an output back that went out before
+            if item.id in self._outputs:
+                continue
+            self._outputs.add(item.id)
             match = _TOOL_SUFFIX.match(item.call_id)
             base = match["base"] if match else item.call_id
             if base in self._delegations:
@@ -627,7 +634,7 @@ class RealtimeSession(llm.RealtimeSession):
         elif action == "session.delegation.created":
             self._on_delegation(data)
         elif action == "session.delegation.cancelled":
-            self._delegations.discard(data.get("delegation_id", ""))
+            self._delegations.pop(data.get("delegation_id", ""), None)
         elif action == "error":
             error = data.get("error") or data
             logger.warning("MOSS error %s: %s", error.get("code"), error.get("message"))
@@ -798,14 +805,13 @@ class RealtimeSession(llm.RealtimeSession):
         ]
         if context:
             task += "\n\n对话里的相关内容：\n" + "\n".join(context)
-        self._delegations.add(delegation_id)
         # a generation with nothing to say and one call: the framework runs the tool
         message_ch = utils.aio.Chan[llm.MessageGeneration]()
         function_ch = utils.aio.Chan[llm.FunctionCall]()
         arguments = json.dumps({param: task}, ensure_ascii=False)
-        function_ch.send_nowait(
-            llm.FunctionCall(call_id=delegation_id, name=name, arguments=arguments)
-        )
+        call = llm.FunctionCall(call_id=delegation_id, name=name, arguments=arguments)
+        self._delegations[delegation_id] = call
+        function_ch.send_nowait(call)
         message_ch.close()
         function_ch.close()
         self.emit(
@@ -822,24 +828,15 @@ class RealtimeSession(llm.RealtimeSession):
         self, delegation_id: str, item: llm.FunctionCallOutput, *, final: bool
     ) -> None:
         if not final:
-            call = next(
-                (
-                    i
-                    for i in self._chat_ctx.items
-                    if i.type == "function_call" and i.call_id == item.call_id
-                ),
-                None,
-            )
             # without ctx.update() first, the tool's only output is its result
-            final = item.call_id == delegation_id and not (
-                call is not None and call.extra.get(_NON_BLOCKING)
-            )
+            call = self._delegations[delegation_id]
+            final = item.call_id == delegation_id and not call.extra.get(_NON_BLOCKING)
         content = _clip(item.output)
         if not final:
             kind = "commentary" if item.reply_required else "thinking"
             self._append(kind, delegation_id, content, "in_progress")
             return
-        self._delegations.discard(delegation_id)
+        del self._delegations[delegation_id]
         if item.is_error:
             self._append("commentary", delegation_id, content or "任务失败了", "failed")
         elif item.reply_required:
