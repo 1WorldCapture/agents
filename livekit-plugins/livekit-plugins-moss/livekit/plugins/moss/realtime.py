@@ -50,6 +50,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import math
 import os
 import re
 import time
@@ -229,6 +230,8 @@ class ConnectionSnapshot:
 
     timestamp is Unix time at attach. started_at, stopped_at and paused_at use
     time.monotonic(). paused_seconds counts only completed standby intervals.
+    reported names the fields of the connection's final RealtimeModelMetrics that MOSS's
+    receipt gave; the others are LiveKit's default zero, not a count of zero.
     """
 
     request_id: str
@@ -237,6 +240,7 @@ class ConnectionSnapshot:
     stopped_at: float | None = None
     paused_seconds: float = 0.0
     paused_at: float | None = None
+    reported: frozenset[str] = frozenset()
 
 
 class RealtimeSession(llm.RealtimeSession):
@@ -662,31 +666,30 @@ class RealtimeSession(llm.RealtimeSession):
         if self._snapshot is None or self._usage_reported:
             return
         self._stop_clock()
-        self._usage_reported = True
         assert self._snapshot.stopped_at is not None
         duration = self._snapshot.stopped_at - self._snapshot.started_at
-        receipt = isinstance(usage, dict) and "audio_duration_ms" in usage
-        if not receipt:
+        receipt = _receipt(usage)
+        if receipt is None:
             logger.warning("MOSS sent no usage for this connection; reporting its length instead")
-        self.emit(
-            "metrics_collected",
-            RealtimeModelMetrics(
-                label=self._realtime_model.label,
-                request_id=self._snapshot.request_id,
-                timestamp=self._snapshot.timestamp,
-                duration=duration,
-                session_duration=usage["audio_duration_ms"] / 1000 if receipt else duration,
-                video_duration=usage.get("video_duration_ms", 0) / 1000 if receipt else 0.0,
-                web_search_count=int(usage.get("web_search_count", 0)) if receipt else 0,
-                estimated=not receipt,
-                input_token_details=RealtimeModelMetrics.InputTokenDetails(),
-                output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
-                metadata=Metadata(
-                    model_name=self._realtime_model.model,
-                    model_provider=self._realtime_model.provider,
-                ),
+        # Build the metrics before marking the connection reported, so a failure leaves the estimate.
+        metrics = RealtimeModelMetrics(
+            label=self._realtime_model.label,
+            request_id=self._snapshot.request_id,
+            timestamp=self._snapshot.timestamp,
+            duration=duration,
+            **(receipt or {"session_duration": duration}),
+            estimated=receipt is None,
+            input_token_details=RealtimeModelMetrics.InputTokenDetails(),
+            output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
+            metadata=Metadata(
+                model_name=self._realtime_model.model,
+                model_provider=self._realtime_model.provider,
             ),
         )
+        self._usage_reported = True
+        if receipt is not None:
+            self._publish(dataclasses.replace(self._snapshot, reported=frozenset(receipt)))
+        self.emit("metrics_collected", metrics)
 
     # ------------------------------------------------------------------ server events
 
@@ -1002,6 +1005,36 @@ class RealtimeSession(llm.RealtimeSession):
                 "status": status,
             }
         )
+
+
+def _receipt(usage: Any) -> dict[str, Any] | None:
+    """The fields of RealtimeModelMetrics that a session.closed usage receipt reports, or None
+    without a valid audio duration. A field MOSS left out or sent malformed stays out: unknown.
+    """
+    if not isinstance(usage, dict):
+        return None
+
+    def number(name: str) -> float | None:
+        value = usage.get(name)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and 0 <= value < math.inf
+        ):
+            return value
+        if value is not None:
+            logger.warning("MOSS usage has an invalid %s: %r", name, value)
+        return None
+
+    audio = number("audio_duration_ms")
+    if audio is None:
+        return None
+    fields: dict[str, Any] = {"session_duration": audio / 1000}
+    if (video := number("video_duration_ms")) is not None:
+        fields["video_duration"] = video / 1000
+    if (searches := number("web_search_count")) is not None and float(searches).is_integer():
+        fields["web_search_count"] = int(searches)
+    return fields
 
 
 def _task_parameter(tool: dict[str, Any]) -> str | None:

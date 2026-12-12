@@ -407,14 +407,19 @@ async def test_recycle_waits_for_receipt(
     fake.auto_close = True
     fake.usage = {"audio_duration_ms": 500}
     await session.aclose()
-    assert [s.request_id for s in snapshots] == ["s-1#1", "s-1#1", "s-1#2", "s-1#2"]
+    # attach, stop, the receipt's fields; then the same for the second connection
+    assert [(s.request_id, s.reported) for s in snapshots] == [
+        (f"s-1#{n}", reported)
+        for n in (1, 2)
+        for reported in (frozenset(), frozenset(), frozenset({"session_duration"}))
+    ]
     assert [
         (m.request_id, m.timestamp, m.session_duration)
         for m in reported
         if m.session_duration or m.estimated
     ] == [
         (snapshots[0].request_id, snapshots[0].timestamp, 1.234),
-        (snapshots[2].request_id, snapshots[2].timestamp, 0.5),
+        (snapshots[3].request_id, snapshots[3].timestamp, 0.5),
     ]
 
 
@@ -486,3 +491,32 @@ async def test_a_lost_connection_reports_its_length(server: tuple[FakeMoss, str]
         ("s-1#1", lost[0].session_duration, True),
         ("s-1#2", 0.5, False),
     ]
+
+
+@pytest.mark.parametrize(
+    ("usage", "reported", "estimated"),
+    [
+        ({"audio_duration_ms": 500}, {"session_duration"}, False),
+        (
+            {"audio_duration_ms": 500, "video_duration_ms": None, "web_search_count": 1},
+            {"session_duration", "web_search_count"},
+            False,
+        ),
+        ({"audio_duration_ms": None}, set(), True),
+    ],
+)
+async def test_a_receipt_reports_only_what_moss_reported(
+    server: tuple[FakeMoss, str], usage: dict[str, Any], reported: set[str], estimated: bool
+) -> None:
+    fake, session, _ = await start(server)
+    fake.usage = usage
+    metrics: list[RealtimeModelMetrics] = []
+    session.on("metrics_collected", metrics.append)
+    snapshots: list[moss.ConnectionSnapshot] = []
+    session.observe_connections(snapshots.append)
+    await session.aclose()
+    (metric,) = [m for m in metrics if m.request_id]
+    assert metric.estimated is estimated
+    assert snapshots[-1].reported == reported
+    if not estimated:
+        assert metric.session_duration == 0.5
