@@ -11,6 +11,7 @@ from typing_extensions import TypedDict
 
 from .. import utils
 from ..llm.chat_context import ChatContext, ChatItem
+from ..llm.realtime import RealtimeSession
 from ..llm.tool_context import (
     CONFIRM_DUPLICATE_PARAM,
     DuplicateMode,
@@ -571,6 +572,16 @@ class _ToolExecutor:
         ctx.session.history.insert(items)
 
         if not any(item.type == "function_call_output" and item.reply_required for item in items):
+            return
+
+        # a realtime model that answers tool output itself got it with the update above; asking
+        # for another reply would say it twice
+        activity = target._activity
+        rt_session = activity.realtime_llm_session if activity is not None else None
+        if (
+            isinstance(rt_session, RealtimeSession)
+            and rt_session.capabilities.auto_tool_reply_generation
+        ):
             return
 
         self._pending_updates.append(
