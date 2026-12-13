@@ -254,7 +254,10 @@ async def test_user_speech_interrupts_only_when_moss_says_so(server: tuple[FakeM
     await session.aclose()
 
 
-async def test_delegation_runs_the_delegate_tool(server: tuple[FakeMoss, str]) -> None:
+async def test_delegation_runs_the_delegate_tool(
+    server: tuple[FakeMoss, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="livekit.plugins.moss")
     fake, session, generations = await start(server, delegate_tool="delegate_task")
 
     @llm.function_tool
@@ -306,6 +309,36 @@ async def test_delegation_runs_the_delegate_tool(server: tuple[FakeMoss, str]) -
     assert all(e["delegation_id"] == DELEGATION for e in sent)
 
     await session.aclose()
+    for stage in ("delegation.received", "delegation.emitted", "delegation.output", "sent"):
+        assert any(
+            f"moss.{stage} " in line and "ref=e5f525e9f250" in line for line in caplog.messages
+        )
+    assert "received=1 emitted=1 pending=0" in caplog.text
+    for private in (
+        DELEGATION,
+        "test-key",
+        "整理桌面截图",
+        "帮我整理截图",
+        "整理好了",
+        "找到 12 张",
+    ):
+        assert private not in caplog.text
+
+
+async def test_delegation_rejections_are_distinct_from_no_event(
+    server: tuple[FakeMoss, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="livekit.plugins.moss")
+    fake, session, generations = await start(server, delegate_tool="delegate_task")
+    await fake.send("session.delegation.created", objective="private objective")
+    await fake.send("error", error={"code": "invalid", "message": "private message"})
+    await fake.send("session.delegation.created", delegation={"id": DELEGATION})
+    await fake.expect("session.delegation.cancel")
+    await session.aclose()
+    assert generations.empty()
+    assert "reason=invalid_id" in caplog.text and "reason=missing_tool" in caplog.text
+    assert "received=2 emitted=0 pending=0 errors=1" in caplog.text
+    assert "private" not in caplog.text and DELEGATION not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -465,11 +498,15 @@ async def test_closing_reports_the_usage_receipt_once(server: tuple[FakeMoss, st
     assert usage[0].metadata and usage[0].metadata.model_provider == "MOSS"
 
 
-async def test_a_lost_connection_reports_its_length(server: tuple[FakeMoss, str]) -> None:
+async def test_a_lost_connection_reports_its_length(
+    server: tuple[FakeMoss, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="livekit.plugins.moss")
     options = APIConnectOptions(max_retry=3, retry_interval=0.1, timeout=5)
     fake, session, _ = await start(server, conn_options=options)
     reported: list[RealtimeModelMetrics] = []
     session.on("metrics_collected", reported.append)
+    await fake.send("session.delegation.created", delegation={"id": DELEGATION})
     await asyncio.sleep(0.3)
 
     # MOSS drops the connection without a receipt; the plugin reattaches to the same session
@@ -485,6 +522,9 @@ async def test_a_lost_connection_reports_its_length(server: tuple[FakeMoss, str]
     # the second connection ends normally, with its own receipt
     fake.usage = {"audio_duration_ms": 500, "video_duration_ms": 0, "web_search_count": 0}
     await session.aclose()
+    first, second = [line for line in caplog.messages if line.startswith("moss.closed ")]
+    assert "received=1 emitted=0" in first and "received=0 emitted=0" in second
+    assert first.split()[1] != second.split()[1]
     assert [
         (m.request_id, m.session_duration, m.estimated) for m in reported if m.session_duration
     ] == [

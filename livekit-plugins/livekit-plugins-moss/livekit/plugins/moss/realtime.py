@@ -49,13 +49,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import math
 import os
 import re
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -90,8 +91,17 @@ _HANDSHAKE_TIMEOUT = 15.0
 _REPLY_TIMEOUT = 10.0
 _MAX_APPEND_CHARS = 2000  # one thinking/commentary append
 _TOOL_SUFFIX = re.compile(r"^(?P<base>.+?)(?:_update_\d+|(?P<final>_final))?$")
+_PROTOCOL_ACTION = re.compile(
+    r"session_attached|error|(?:session|response|input|output|media|conversation)\.[a-z_.]{1,48}"
+)
 # the framework marks a call whose tool released the turn with ctx.update() before returning
 _NON_BLOCKING = "__livekit_agents_tool_non_blocking"
+
+
+def _ref(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return "-"
+    return hashlib.sha256(value.encode(errors="replace")).hexdigest()[:12]
 
 
 @dataclass
@@ -253,7 +263,7 @@ class RealtimeSession(llm.RealtimeSession):
 
         self._session_id: str | None = None
         self._retries = 0
-        self._out = utils.aio.Chan[str | bytes]()
+        self._out = utils.aio.Chan[dict[str, Any] | bytes]()
         self._ready = False
         self._closing = asyncio.Event()
         self._update_lock = asyncio.Lock()
@@ -271,6 +281,8 @@ class RealtimeSession(llm.RealtimeSession):
         self._turn_items: dict[str, str] = {}
         # usage is billed per connection: when this one attached, and whether its usage went out
         self._connections = 0
+        self._connection_ref = "-"
+        self._counts: Counter[str] = Counter()
         self._snapshot: ConnectionSnapshot | None = None
         self._observers: set[Callable[[ConnectionSnapshot], None]] = set()
         self._usage_reported = False
@@ -350,7 +362,7 @@ class RealtimeSession(llm.RealtimeSession):
                 if item.reply_required:
                     replies.append(item.call_id)
             else:
-                logger.debug("dropping a tool output MOSS did not ask for: %s", item.call_id)
+                self._trace("output.ignored", ref=_ref(base))
 
         if replies:
             self._send({"action": "response.create", "response": {"call_ids": replies}})
@@ -465,9 +477,18 @@ class RealtimeSession(llm.RealtimeSession):
 
     # ------------------------------------------------------------------ connection
 
+    def _trace(self, stage: str, **fields: object) -> None:
+        # Only protocol metadata. In particular, never log packets, arguments or tool outputs.
+        logger.info(
+            "moss.%s conn=%s %s",
+            stage,
+            self._connection_ref,
+            " ".join(f"{k}={v}" for k, v in fields.items()),
+        )
+
     def _send(self, message: dict[str, Any]) -> None:
         if not self._out.closed:
-            self._out.send_nowait(json.dumps(message, ensure_ascii=False))
+            self._out.send_nowait(message)
 
     def _expect(self, action: str) -> asyncio.Future[dict[str, Any]]:
         future = asyncio.get_running_loop().create_future()
@@ -483,7 +504,7 @@ class RealtimeSession(llm.RealtimeSession):
                     break
                 retries = self._retries
                 if retries >= self._opts.conn_options.max_retry:
-                    logger.error("MOSS connection failed", exc_info=e)
+                    logger.error("MOSS connection failed: %s", type(e).__name__)
                     self.emit(
                         "error",
                         llm.RealtimeModelError(
@@ -496,11 +517,18 @@ class RealtimeSession(llm.RealtimeSession):
                     break
                 delay = self._opts.conn_options._interval_for_retry(retries)
                 self._retries += 1
-                logger.warning("MOSS connection lost, reconnecting in %.1fs: %s", delay, e)
+                logger.warning(
+                    "MOSS connection lost, reconnecting in %.1fs: %s", delay, type(e).__name__
+                )
                 await asyncio.sleep(delay)
 
     async def _connection(self, *, reconnecting: bool) -> None:
         """One WebSocket connection, from attach to its close."""
+        self._connection_ref = "-"
+        self._counts.clear()
+        self._trace(
+            "connect", reconnecting=reconnecting, client=self._opts.delegate_tool is not None
+        )
         url = f"{self._opts.base_url}?model={self._opts.model}"
         headers = {"Authorization": f"Bearer {self._opts.api_key}"}
         started = time.perf_counter()
@@ -526,6 +554,7 @@ class RealtimeSession(llm.RealtimeSession):
             handshake.result()
             tasks.remove(handshake)
             self._retries = 0
+            self._trace("ready")
             if not reconnecting:
                 self._report_connection_acquired(time.perf_counter() - started)
             else:
@@ -549,6 +578,15 @@ class RealtimeSession(llm.RealtimeSession):
             self._report_usage(None)
             await utils.aio.cancel_and_wait(*tasks)
             await ws.close()
+            self._trace(
+                "closed",
+                code=ws.close_code,
+                received=self._counts["session.delegation.created"],
+                emitted=self._counts["emitted"],
+                pending=len(self._delegations),
+                errors=self._counts["error"] + self._counts["handler_error"],
+                events=json.dumps(self._counts, separators=(",", ":")),
+            )
             self._snapshot = None
             # what was waiting for this connection will not hear back
             for future in [*self._updated, *(f for q in self._expected.values() for f in q)]:
@@ -573,12 +611,19 @@ class RealtimeSession(llm.RealtimeSession):
         if self._opts.delegate_tool is not None:
             attach["delegation"] = {"type": "client"}
         attached = await request(attach, "session_attached")
+        self._trace("attached", client=attached.get("delegation") == "client")
         if self._opts.delegate_tool is not None and attached.get("delegation") != "client":
-            logger.warning("MOSS did not grant client delegation: %s", attached.get("delegation"))
+            logger.warning("MOSS did not grant client delegation")
 
         updated = asyncio.get_running_loop().create_future()
         self._updated.append(updated)
-        await send({"action": "session.update", "session": self._session_config()})
+        config = self._session_config()
+        self._trace(
+            "configure",
+            advertised=len(config["tools"]),
+            delegate=self._opts.delegate_tool in self._tools.function_tools,
+        )
+        await send({"action": "session.update", "session": config})
         data = await asyncio.wait_for(updated, _HANDSHAKE_TIMEOUT)
         if data.get("error"):
             raise llm.RealtimeError(f"MOSS rejected the session configuration: {data['error']}")
@@ -603,7 +648,14 @@ class RealtimeSession(llm.RealtimeSession):
             if isinstance(message, bytes):
                 await ws.send_bytes(message)
             else:
-                await ws.send_str(message)
+                await ws.send_str(json.dumps(message, ensure_ascii=False))
+                if "delegation_id" in message:
+                    self._trace(
+                        "sent",
+                        action=message["action"],
+                        ref=_ref(message["delegation_id"]),
+                        status=message.get("status", "-"),
+                    )
 
     async def _recycle(self) -> None:
         """End the connection before MOSS's 60-minute limit, between replies; _main reattaches."""
@@ -636,12 +688,32 @@ class RealtimeSession(llm.RealtimeSession):
                 self._on_audio(msg.data)
             elif msg.type == aiohttp.WSMsgType.TEXT:
                 event = json.loads(msg.data)
+                action = event.get("action", "")
+                # Count on receipt, before dispatch. Never print a frame or transcript delta.
+                label = (
+                    action
+                    if isinstance(action, str) and _PROTOCOL_ACTION.fullmatch(action)
+                    else "unknown"
+                )
+                if (
+                    len(self._counts) >= 64
+                    and label not in self._counts
+                    and label not in ("session.delegation.created", "error")
+                ):
+                    label = "other"
+                self._counts[label] += 1
                 try:
-                    self._on_event(event.get("action", ""), event.get("data") or {})
-                    if event.get("action") == "session.closed":
+                    self._on_event(action, event.get("data") or {})
+                    if action == "session.closed":
                         return
-                except Exception:
-                    logger.exception("failed to handle a MOSS event: %s", event.get("action"))
+                except Exception as exc:
+                    self._counts["handler_error"] += 1
+                    logger.error(
+                        "moss.handler_error conn=%s action=%s error=%s",
+                        self._connection_ref,
+                        label,
+                        type(exc).__name__,
+                    )
             elif msg.type in (
                 aiohttp.WSMsgType.CLOSE,
                 aiohttp.WSMsgType.CLOSED,
@@ -700,6 +772,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._session_id = data.get("session_id") or self._session_id
             self._connections += 1
             self._usage_reported = False
+            self._connection_ref = _ref(f"{self._session_id}#{self._connections}")
             self._publish(
                 ConnectionSnapshot(
                     f"{self._session_id}#{self._connections}", time.time(), time.monotonic()
@@ -721,6 +794,7 @@ class RealtimeSession(llm.RealtimeSession):
                     )
                 )
         elif action == "session.updated":
+            self._trace("configured", accepted=not data.get("error"))
             if self._updated and not (future := self._updated.popleft()).done():
                 future.set_result(data)
         elif action == "session.closed":
@@ -750,6 +824,7 @@ class RealtimeSession(llm.RealtimeSession):
             if (run := self._runs.get(data.get("run_id", ""))) is not None:
                 self._on_output_text(run, data.get("text", ""))
         elif action == "output.transcript.done":
+            self._trace(action, run=_ref(data.get("run_id")))
             if (run := self._runs.get(data.get("run_id", ""))) is not None:
                 self._on_output_text(run, data.get("text", ""))
                 if run.generation is not None and not run.held:
@@ -778,15 +853,29 @@ class RealtimeSession(llm.RealtimeSession):
             if (run := self._runs.get(response.get("id", ""))) is not None and run.call_ids:
                 self._hold(run)
         elif action in ("response.ended", "response.interrupted"):
+            self._trace(
+                action,
+                run=_ref(data.get("run_id")),
+                received=self._counts["session.delegation.created"],
+            )
             if (run := self._runs.get(data.get("run_id", ""))) is not None:
                 self._end_run(run)
         elif action == "session.delegation.created":
             self._on_delegation(data)
         elif action == "session.delegation.cancelled":
-            self._delegations.pop(data.get("delegation_id", ""), None)
+            ref = data.get("delegation_id", "")
+            self._trace("delegation.cancelled", ref=_ref(ref), pending=ref in self._delegations)
+            self._delegations.pop(ref, None)
+        elif action.startswith("session.delegation.") and _PROTOCOL_ACTION.fullmatch(action):
+            self._trace("delegation.unhandled", action=action, ref=_ref(data.get("delegation_id")))
         elif action == "error":
             error = data.get("error") or data
-            logger.warning("MOSS error %s: %s", error.get("code"), error.get("message"))
+            code = str(error.get("code"))
+            logger.warning(
+                "moss.error conn=%s code=%s",
+                self._connection_ref,
+                code if re.fullmatch(r"[\w.-]{1,64}", code, re.ASCII) else "unknown",
+            )
 
     def _user_started(self) -> None:
         if not self._user_speaking:
@@ -795,6 +884,8 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _on_input_transcript(self, action: str, data: dict[str, Any]) -> None:
         turn = str(data.get("turn", ""))
+        if action != "input.transcript.updated":
+            self._trace(action, turn=_ref(turn))
         item_id = self._turn_items.setdefault(turn, utils.shortuuid("item_moss_user_"))
         self.emit(
             "input_audio_transcription_completed",
@@ -807,6 +898,9 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _on_response_created(self, data: dict[str, Any]) -> None:
         run = _Run(run_id=data.get("run_id", ""))
+        self._trace(
+            "response.created", run=_ref(run.run_id), turn=_ref(str(data.get("turn_id", "")))
+        )
         self._runs[run.run_id] = run
         future = self._reply_futures.pop(data.get("client_event_id", ""), None)
         if future is None and data.get("client_event_id") is None and self._reply_futures:
@@ -878,6 +972,17 @@ class RealtimeSession(llm.RealtimeSession):
     def _on_function_call(self, data: dict[str, Any]) -> None:
         call_id = data.get("call_id")
         run = self._runs.get(data.get("response_id", ""))
+        name = data.get("name")
+        self._trace(
+            "function",
+            run=_ref(data.get("response_id")),
+            ref=_ref(call_id),
+            tool=name
+            if isinstance(name, str) and self._tools.get_function_tool(name)
+            else "unknown",
+            duplicate=bool(run and call_id in run.call_ids),
+            held=bool(run and run.held),
+        )
         if not call_id or run is None or call_id in run.call_ids or run.held:
             return
         run.call_ids.add(call_id)
@@ -925,14 +1030,26 @@ class RealtimeSession(llm.RealtimeSession):
         try:
             await asyncio.wait_for(created, _HANDSHAKE_TIMEOUT)
         except (asyncio.TimeoutError, APIConnectionError):
-            logger.warning("MOSS did not confirm the result of %s", item.call_id)
+            logger.warning("MOSS did not confirm tool result ref=%s", _ref(item.call_id))
+        else:
+            self._trace("function.result", ref=_ref(item.call_id), error=item.is_error)
 
     # ------------------------------------------------------------------ delegation
 
     def _on_delegation(self, data: dict[str, Any]) -> None:
-        delegation_id = (data.get("delegation") or {}).get("id")
+        delegation = data.get("delegation") if isinstance(data, dict) else None
+        delegation_id = delegation.get("id") if isinstance(delegation, dict) else None
+        ref = _ref(delegation_id)
+        self._trace(
+            "delegation.received",
+            ref=ref,
+            objective=bool(isinstance(data, dict) and data.get("objective")),
+        )
         name = self._opts.delegate_tool
-        if not delegation_id or name is None:
+        if not isinstance(delegation_id, str) or not delegation_id or name is None:
+            self._trace(
+                "delegation.ignored", ref=ref, reason="disabled" if name is None else "invalid_id"
+            )
             return
         tool = next(
             (
@@ -944,7 +1061,12 @@ class RealtimeSession(llm.RealtimeSession):
         )
         param = _task_parameter(tool) if tool is not None else None
         if param is None:
-            logger.error("cannot delegate: the agent has no tool %r taking one string", name)
+            self._trace(
+                "delegation.rejected",
+                ref=ref,
+                reason="missing_tool" if tool is None else "invalid_schema",
+            )
+            logger.error("cannot delegate: no compatible tool ref=%s", ref)
             self._send({"action": "session.delegation.cancel", "delegation_id": delegation_id})
             return
         task = data.get("objective") or ""
@@ -972,6 +1094,8 @@ class RealtimeSession(llm.RealtimeSession):
                 response_id=delegation_id,
             ),
         )
+        self._counts["emitted"] += 1
+        self._trace("delegation.emitted", ref=ref)
 
     def _report_delegation(
         self, delegation_id: str, item: llm.FunctionCallOutput, *, final: bool
@@ -981,6 +1105,14 @@ class RealtimeSession(llm.RealtimeSession):
             call = self._delegations[delegation_id]
             final = item.call_id == delegation_id and not call.extra.get(_NON_BLOCKING)
         content = _clip(item.output)
+        self._trace(
+            "delegation.output",
+            ref=_ref(delegation_id),
+            final=final,
+            error=item.is_error,
+            reply=item.reply_required,
+            empty=not content,
+        )
         if not final:
             kind = "commentary" if item.reply_required else "thinking"
             self._append(kind, delegation_id, content, "in_progress")
@@ -1023,7 +1155,7 @@ def _receipt(usage: Any) -> dict[str, Any] | None:
         ):
             return value
         if value is not None:
-            logger.warning("MOSS usage has an invalid %s: %r", name, value)
+            logger.warning("MOSS usage has an invalid %s", name)
         return None
 
     audio = number("audio_duration_ms")
